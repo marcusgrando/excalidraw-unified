@@ -34,7 +34,7 @@ docker run -d \
   excalidraw-unified
 ```
 
-The Docker build uses Node.js 24 LTS and resolves Excalidraw's latest `v*` release tag at build time. To pin a specific version or test another ref, pass build args explicitly:
+All versions are pinned in the `ARG` block at the top of the `Dockerfile`: Node.js, Alpine and its packages, Excalidraw, the room server and its npm dependencies. To upgrade, change the number there. To test another version without editing the file, pass build args:
 
 ```bash
 docker build \

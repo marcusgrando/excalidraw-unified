@@ -1,28 +1,59 @@
 # =============================================================================
 # Excalidraw Unified - Single image with Frontend + Room + Nginx
-# Using Node.js 24 LTS
 # =============================================================================
+
+# -----------------------------------------------------------------------------
+# Versions. Everything this image installs directly is pinned here.
+# Alpine keeps only the newest build of each package, so the build fails when a
+# pinned Alpine version is replaced. Update the number here when that happens.
+# -----------------------------------------------------------------------------
+ARG NODE_VERSION=26.15.1
+ARG ALPINE_VERSION=3.25
+
+ARG EXCALIDRAW_REF=v0.18.1
+# excalidraw-room publishes no tags. This is master as of 2023-12-15.
+ARG EXCALIDRAW_ROOM_REF=03ff435860b508d7cd9e005cfc90f7977ae2a593
+
+# Room server runtime dependencies (npm)
+ARG DEBUG_VERSION=4.4.3
+ARG DOTENV_VERSION=18.0.10
+ARG EXPRESS_VERSION=5.3.0
+ARG SOCKET_IO_VERSION=4.8.4
+
+# Alpine packages in the final image
+ARG NGINX_VERSION=1.30.9
+ARG SUPERVISOR_VERSION=4.3.0
+ARG BASH_VERSION=5.3.9
+ARG CURL_VERSION=8.24.0
+
+# Build-only tools
+ARG GIT_VERSION=2.56.1
+ARG YARN_VERSION=1.22.22
+
+# -----------------------------------------------------------------------------
+# Base for the build stages. Node.js 26 images no longer ship Yarn.
+# -----------------------------------------------------------------------------
+FROM node:${NODE_VERSION}-alpine${ALPINE_VERSION} AS builder-base
+
+ARG GIT_VERSION
+ARG YARN_VERSION
+
+RUN apk add --no-cache "git=~${GIT_VERSION}" \
+    && npm install -g "yarn@${YARN_VERSION}"
 
 # -----------------------------------------------------------------------------
 # Stage 1: Build Excalidraw Frontend
 # -----------------------------------------------------------------------------
-FROM node:24-alpine AS frontend-builder
+FROM builder-base AS frontend-builder
 
-ARG EXCALIDRAW_REF=latest
+ARG EXCALIDRAW_REF
 
 WORKDIR /opt/excalidraw
 
-RUN apk add --no-cache git
-
-RUN set -eux; \
-    git init; \
-    git remote add origin https://github.com/excalidraw/excalidraw.git; \
-    if [ "$EXCALIDRAW_REF" = "latest" ]; then \
-        EXCALIDRAW_REF="$(git ls-remote --tags --refs --sort='v:refname' origin 'v*' | tail -n 1 | sed 's#.*refs/tags/##')"; \
-    fi; \
-    echo "Using Excalidraw ref: $EXCALIDRAW_REF"; \
-    git fetch --depth 1 origin "$EXCALIDRAW_REF"; \
-    git checkout --detach FETCH_HEAD
+RUN git init \
+    && git remote add origin https://github.com/excalidraw/excalidraw.git \
+    && git fetch --depth 1 origin "$EXCALIDRAW_REF" \
+    && git checkout --detach FETCH_HEAD
 
 RUN yarn install --network-timeout 600000 --ignore-engines
 
@@ -37,13 +68,15 @@ RUN yarn build:app:docker
 # -----------------------------------------------------------------------------
 # Stage 2: Build Excalidraw Room Server
 # -----------------------------------------------------------------------------
-FROM node:24-alpine AS room-builder
+FROM builder-base AS room-builder
 
-ARG EXCALIDRAW_ROOM_REF=03ff435860b508d7cd9e005cfc90f7977ae2a593
+ARG EXCALIDRAW_ROOM_REF
+ARG DEBUG_VERSION
+ARG DOTENV_VERSION
+ARG EXPRESS_VERSION
+ARG SOCKET_IO_VERSION
 
 WORKDIR /opt/room
-
-RUN apk add --no-cache git
 
 RUN git init \
     && git remote add origin https://github.com/excalidraw/excalidraw-room.git \
@@ -52,24 +85,42 @@ RUN git init \
 
 RUN yarn install --network-timeout 600000 && yarn build
 
-RUN rm -rf node_modules && yarn install --production --network-timeout 600000
+# The upstream lockfile dates from 2023 and lists build tools as production
+# dependencies. Install only what dist/index.js requires, at pinned versions.
+WORKDIR /opt/room-runtime
+
+RUN npm init -y > /dev/null \
+    && npm install --omit=dev --save-exact --no-fund \
+        "debug@${DEBUG_VERSION}" \
+        "dotenv@${DOTENV_VERSION}" \
+        "express@${EXPRESS_VERSION}" \
+        "socket.io@${SOCKET_IO_VERSION}"
 
 # -----------------------------------------------------------------------------
 # Stage 3: Final Image
 # -----------------------------------------------------------------------------
-FROM node:24-alpine
+FROM node:${NODE_VERSION}-alpine${ALPINE_VERSION}
+
+ARG NGINX_VERSION
+ARG SUPERVISOR_VERSION
+ARG BASH_VERSION
+ARG CURL_VERSION
 
 LABEL maintainer="excalidraw-unified"
 LABEL description="Excalidraw with collaboration support in a single container"
 
-RUN apk add --no-cache nginx supervisor bash curl
+RUN apk add --no-cache \
+    "nginx=~${NGINX_VERSION}" \
+    "supervisor=~${SUPERVISOR_VERSION}" \
+    "bash=~${BASH_VERSION}" \
+    "curl=~${CURL_VERSION}"
 
 RUN mkdir -p /var/log/supervisor /run/nginx /app/frontend /app/room /etc/supervisor/conf.d
 
 COPY --from=frontend-builder /opt/excalidraw/excalidraw-app/build /app/frontend
 COPY --from=room-builder /opt/room/dist /app/room/dist
-COPY --from=room-builder /opt/room/node_modules /app/room/node_modules
-COPY --from=room-builder /opt/room/package.json /app/room/
+COPY --from=room-builder /opt/room-runtime/node_modules /app/room/node_modules
+COPY --from=room-builder /opt/room-runtime/package.json /app/room/
 
 # -----------------------------------------------------------------------------
 # Nginx Configuration (inline)

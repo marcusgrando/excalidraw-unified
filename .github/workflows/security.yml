@@ -1,0 +1,77 @@
+# GitHub emails the author of the cron line when a scheduled run fails, so a
+# failure here is the weekly security alert.
+name: Weekly security check
+
+on:
+  schedule:
+    - cron: "17 11 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  image:
+    name: Known vulnerabilities in the image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: docker build -t excalidraw-unified:scan .
+
+      # Grype, because Trivy does not detect the version of a copied node binary.
+      - name: Scan
+        run: |
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          trap 'echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"' EXIT
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            anchore/grype:v0.124.0@sha256:4a04a5aa499cf7b31034a7a64adc098d642ab35b76535db878503dfacf8e9a77 \
+            docker:excalidraw-unified:scan --quiet --fail-on high | tee -a "$GITHUB_STEP_SUMMARY"
+
+  upstream:
+    name: New Excalidraw versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Libraries bundled into the frontend are only fixed by a new release.
+      - name: Compare pinned commits with upstream
+        run: |
+          status=0
+          check() {
+            local arg=$1 latest=$2 name=$3 pinned
+            pinned=$(sed -n "s/^ARG $arg=//p" Dockerfile)
+            if [ -z "$pinned" ] || [ -z "$latest" ]; then
+              echo "::error::Could not read the version of $arg"
+              status=1
+            elif [ "$pinned" != "$latest" ]; then
+              echo "::error::$arg is outdated. Latest: $name ($latest)"
+              echo "- $arg is outdated. Latest: $name (\`$latest\`)" >> "$GITHUB_STEP_SUMMARY"
+              status=1
+            else
+              echo "$arg is up to date"
+            fi
+          }
+
+          # The last line is the newest tag, dereferenced to its commit.
+          read -r commit ref < <(
+            git ls-remote --tags --sort=v:refname https://github.com/excalidraw/excalidraw.git 'v*' |
+              grep -E 'refs/tags/v[0-9.]+(\^\{\})?$' | tail -n 1
+          ) || true
+          check EXCALIDRAW_REF "${commit:-}" "${ref:-}"
+
+          read -r commit ref < <(git ls-remote https://github.com/excalidraw/excalidraw-room.git HEAD) || true
+          check EXCALIDRAW_ROOM_REF "${commit:-}" "master"
+
+          exit "$status"

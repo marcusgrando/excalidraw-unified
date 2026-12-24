@@ -10,7 +10,9 @@
 ARG NODE_VERSION=26.15.1
 ARG ALPINE_VERSION=3.25
 
-ARG EXCALIDRAW_REF=v0.18.1
+# Commits instead of tags, because a tag can be moved to different code.
+# v0.18.1
+ARG EXCALIDRAW_REF=a2ec2889babf7d2295469c6d90ebe77fae57df84
 # excalidraw-room publishes no tags. This is master as of 2023-12-15.
 ARG EXCALIDRAW_ROOM_REF=03ff435860b508d7cd9e005cfc90f7977ae2a593
 
@@ -19,12 +21,12 @@ ARG DEBUG_VERSION=4.4.3
 ARG DOTENV_VERSION=18.0.10
 ARG EXPRESS_VERSION=5.3.0
 ARG SOCKET_IO_VERSION=4.8.4
+# Indirect npm dependencies resolve to the newest version published before this
+# date. Move it forward when upgrading any of the packages above.
+ARG NPM_BEFORE=2026-12-23T00:00:00Z
 
 # Alpine packages in the final image
 ARG NGINX_VERSION=1.30.9
-ARG SUPERVISOR_VERSION=4.3.0
-ARG BASH_VERSION=5.3.9
-ARG CURL_VERSION=8.24.0
 
 # Build-only tools
 ARG GIT_VERSION=2.56.1
@@ -55,15 +57,79 @@ RUN git init \
     && git fetch --depth 1 origin "$EXCALIDRAW_REF" \
     && git checkout --detach FETCH_HEAD
 
-RUN yarn install --network-timeout 600000 --ignore-engines
+# Connect collaboration to the origin that served the page, so nothing has to be
+# rewritten at startup and the files stay read-only. Remove the third-party
+# analytics script, which runs with access to the drawings and room keys. Serve
+# the fonts from this image instead of the Excalidraw CDN.
+# Each check fails the build when an Excalidraw upgrade moves the patched code.
+RUN set -eux; \
+    collab=excalidraw-app/collab/Collab.tsx; \
+    page=excalidraw-app/index.html; \
+    fonts=scripts/woff2/woff2-vite-plugins.js; \
+    grep -q 'import.meta.env.VITE_APP_WS_SERVER_URL' "$collab"; \
+    sed -i 's/import\.meta\.env\.VITE_APP_WS_SERVER_URL/window.location.origin/' "$collab"; \
+    grep -q '<!-- end LEGACY GOOGLE ANALYTICS -->' "$page"; \
+    sed -i '/<!-- 100% privacy friendly analytics -->/,/<!-- end LEGACY GOOGLE ANALYTICS -->/d' "$page"; \
+    ! grep -q simpleanalytics "$page"; \
+    grep -q '</html>' "$page"; \
+    grep -q 'https://excalidraw.nyc3.cdn.digitaloceanspaces.com/oss/' "$fonts"; \
+    sed -i 's#https://excalidraw.nyc3.cdn.digitaloceanspaces.com/oss/#/#' "$fonts"; \
+    mkdir -p public/fonts; \
+    cp -r packages/excalidraw/fonts/Assistant public/fonts/
 
-ENV VITE_APP_WS_SERVER_URL="__EXCALIDRAW_WS_URL__"
-ENV VITE_APP_DISABLE_TRACKING=true
+RUN yarn install --frozen-lockfile --network-timeout 600000 --ignore-engines
+
 ENV NODE_ENV=production
 ENV NODE_OPTIONS=--max-old-space-size=2048
 ENV YARN_IGNORE_ENGINES=1
 
 RUN yarn build:app:docker
+
+# Content-Security-Policy: only scripts built into this image can run, and the
+# page can only talk to this server and to the Excalidraw backends that store
+# shared links, collaboration scenes, images and libraries. Without unsafe-eval,
+# exported SVGs embed whole fonts, because the font subsetter needs eval.
+RUN node - <<'CSP_EOF'
+const { createHash } = require("node:crypto");
+const { readFileSync, writeFileSync } = require("node:fs");
+
+const html = readFileSync("excalidraw-app/build/index.html", "utf8");
+const inlineScriptHashes = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(
+  ([, code]) => `'sha256-${createHash("sha256").update(code).digest("base64")}'`,
+);
+if (inlineScriptHashes.length === 0) {
+  throw new Error("no inline scripts found in index.html");
+}
+
+const policy = {
+  "default-src": ["'self'"],
+  "script-src": ["'self'", "'wasm-unsafe-eval'", ...inlineScriptHashes],
+  "style-src": ["'self'", "'unsafe-inline'"],
+  "img-src": ["'self'", "data:", "blob:"],
+  "font-src": ["'self'", "data:"],
+  "connect-src": [
+    "'self'",
+    "data:",
+    "blob:",
+    "https://json.excalidraw.com",
+    "https://libraries.excalidraw.com",
+    "https://oss-ai.excalidraw.com",
+    "https://us-central1-excalidraw-room-persistence.cloudfunctions.net",
+    "https://firestore.googleapis.com",
+    "https://firebasestorage.googleapis.com",
+  ],
+  "worker-src": ["'self'", "blob:"],
+  "frame-src": ["https:"],
+  "frame-ancestors": ["'self'"],
+  "form-action": ["'self'"],
+  "base-uri": ["'none'"],
+  "object-src": ["'none'"],
+};
+const value = Object.entries(policy)
+  .map(([directive, sources]) => [directive, ...sources].join(" "))
+  .join("; ");
+writeFileSync("/opt/csp.conf", `add_header Content-Security-Policy "${value}" always;\n`);
+CSP_EOF
 
 # -----------------------------------------------------------------------------
 # Stage 2: Build Excalidraw Room Server
@@ -75,6 +141,7 @@ ARG DEBUG_VERSION
 ARG DOTENV_VERSION
 ARG EXPRESS_VERSION
 ARG SOCKET_IO_VERSION
+ARG NPM_BEFORE
 
 WORKDIR /opt/room
 
@@ -83,14 +150,15 @@ RUN git init \
     && git fetch --depth 1 origin "$EXCALIDRAW_ROOM_REF" \
     && git checkout --detach FETCH_HEAD
 
-RUN yarn install --network-timeout 600000 && yarn build
+RUN yarn install --frozen-lockfile --network-timeout 600000 && yarn build
 
 # The upstream lockfile dates from 2023 and lists build tools as production
 # dependencies. Install only what dist/index.js requires, at pinned versions.
 WORKDIR /opt/room-runtime
 
 RUN npm init -y > /dev/null \
-    && npm install --omit=dev --save-exact --no-fund \
+    && npm install --before="${NPM_BEFORE}" --ignore-scripts \
+        --omit=dev --save-exact --no-fund \
         "debug@${DEBUG_VERSION}" \
         "dotenv@${DOTENV_VERSION}" \
         "express@${EXPRESS_VERSION}" \
@@ -98,26 +166,25 @@ RUN npm init -y > /dev/null \
 
 # -----------------------------------------------------------------------------
 # Stage 3: Final Image
+#
+# Plain Alpine with only nginx and the node binary: no npm, Yarn, Python, bash or
+# curl. Everything runs as an unprivileged user that owns no file in the image,
+# and only /tmp is written to, so the root filesystem can be mounted read-only.
 # -----------------------------------------------------------------------------
-FROM node:${NODE_VERSION}-alpine${ALPINE_VERSION}
+FROM alpine:${ALPINE_VERSION}
 
 ARG NGINX_VERSION
-ARG SUPERVISOR_VERSION
-ARG BASH_VERSION
-ARG CURL_VERSION
 
 LABEL maintainer="excalidraw-unified"
 LABEL description="Excalidraw with collaboration support in a single container"
 
-RUN apk add --no-cache \
-    "nginx=~${NGINX_VERSION}" \
-    "supervisor=~${SUPERVISOR_VERSION}" \
-    "bash=~${BASH_VERSION}" \
-    "curl=~${CURL_VERSION}"
+# libstdc++ and libatomic are required by the node binary.
+RUN apk upgrade --no-cache \
+    && apk add --no-cache "nginx=~${NGINX_VERSION}" libstdc++ libatomic
 
-RUN mkdir -p /var/log/supervisor /run/nginx /app/frontend /app/room /etc/supervisor/conf.d
-
+COPY --from=builder-base /usr/local/bin/node /usr/local/bin/node
 COPY --from=frontend-builder /opt/excalidraw/excalidraw-app/build /app/frontend
+COPY --from=frontend-builder /opt/csp.conf /etc/nginx/csp.conf
 COPY --from=room-builder /opt/room/dist /app/room/dist
 COPY --from=room-builder /opt/room-runtime/node_modules /app/room/node_modules
 COPY --from=room-builder /opt/room-runtime/package.json /app/room/
@@ -125,10 +192,10 @@ COPY --from=room-builder /opt/room-runtime/package.json /app/room/
 # -----------------------------------------------------------------------------
 # Nginx Configuration (inline)
 # -----------------------------------------------------------------------------
-RUN cat > /etc/nginx/nginx.conf << 'NGINX_EOF'
+COPY <<'NGINX_EOF' /etc/nginx/nginx.conf
 worker_processes auto;
 error_log /dev/stderr warn;
-pid /run/nginx/nginx.pid;
+pid /tmp/nginx.pid;
 
 events {
     worker_connections 1024;
@@ -144,6 +211,16 @@ http {
 
     access_log /dev/stdout main;
 
+    client_body_temp_path /tmp/nginx_client_body;
+    proxy_temp_path /tmp/nginx_proxy;
+    fastcgi_temp_path /tmp/nginx_fastcgi;
+    uwsgi_temp_path /tmp/nginx_uwsgi;
+    scgi_temp_path /tmp/nginx_scgi;
+
+    server_tokens off;
+    client_header_timeout 15s;
+    client_body_timeout 15s;
+
     sendfile on;
     tcp_nopush on;
     tcp_nodelay on;
@@ -156,8 +233,9 @@ http {
     gzip_types text/plain text/css text/xml application/json application/javascript
                application/rss+xml application/atom+xml image/svg+xml;
 
+    # The room server has no TCP port, so other containers cannot bypass nginx.
     upstream room_server {
-        server 127.0.0.1:3002;
+        server unix:/tmp/room.sock;
     }
 
     server {
@@ -167,8 +245,11 @@ http {
         root /app/frontend;
         index index.html;
 
+        # Without merge, a location with its own add_header drops these.
+        add_header_inherit merge;
         add_header X-Frame-Options "SAMEORIGIN" always;
         add_header X-Content-Type-Options "nosniff" always;
+        include /etc/nginx/csp.conf;
 
         location /socket.io/ {
             proxy_pass http://room_server;
@@ -203,83 +284,35 @@ http {
 NGINX_EOF
 
 # -----------------------------------------------------------------------------
-# Supervisor Configuration (inline)
-# -----------------------------------------------------------------------------
-RUN cat > /etc/supervisor/conf.d/supervisord.conf << 'SUPERVISOR_EOF'
-[supervisord]
-nodaemon=true
-user=root
-logfile=/var/log/supervisor/supervisord.log
-pidfile=/var/run/supervisord.pid
-loglevel=info
-
-[program:nginx]
-command=/usr/sbin/nginx -g "daemon off;"
-autostart=true
-autorestart=true
-priority=10
-stdout_logfile=/dev/stdout
-stdout_logfile_maxbytes=0
-stderr_logfile=/dev/stderr
-stderr_logfile_maxbytes=0
-
-[program:room]
-command=node /app/room/dist/index.js
-directory=/app/room
-autostart=true
-autorestart=true
-priority=20
-environment=PORT="3002",NODE_ENV="production"
-stdout_logfile=/dev/stdout
-stdout_logfile_maxbytes=0
-stderr_logfile=/dev/stderr
-stderr_logfile_maxbytes=0
-SUPERVISOR_EOF
-
-# -----------------------------------------------------------------------------
 # Entrypoint Script (inline)
 # -----------------------------------------------------------------------------
-RUN cat > /entrypoint.sh << 'ENTRYPOINT_EOF'
-#!/bin/bash
-set -e
+COPY --chmod=755 <<'ENTRYPOINT_EOF' /entrypoint.sh
+#!/bin/sh
+# nginx is PID 1: when it stops, the container stops. The room server restarts on
+# its own, so a crash there interrupts collaboration but not the drawing page.
+(
+    while :; do
+        # A killed server leaves its socket behind and could not bind again.
+        rm -f /tmp/room.sock
+        node --permission --allow-net --allow-fs-read=/app/room /app/room/dist/index.js
+        echo "[entrypoint] room server exited with status $?, restarting in 1s" >&2
+        sleep 1
+    done
+) &
 
-PLACEHOLDER="__EXCALIDRAW_WS_URL__"
-FRONTEND_DIR="/app/frontend"
-
-if [ -z "$EXCALIDRAW_URL" ]; then
-    echo "[entrypoint] EXCALIDRAW_URL not set, using http://localhost"
-    EXCALIDRAW_URL="http://localhost"
-fi
-
-EXCALIDRAW_URL="${EXCALIDRAW_URL%/}"
-
-if [[ "$EXCALIDRAW_URL" == https://* ]]; then
-    WS_URL="${EXCALIDRAW_URL/https:/wss:}"
-else
-    WS_URL="${EXCALIDRAW_URL/http:/ws:}"
-fi
-
-echo "[entrypoint] Base URL: $EXCALIDRAW_URL"
-echo "[entrypoint] WebSocket URL: $WS_URL"
-
-find "$FRONTEND_DIR" -name "*.js" -type f | while read -r file; do
-    if grep -q "$PLACEHOLDER" "$file" 2>/dev/null; then
-        sed -i "s|$PLACEHOLDER|$WS_URL|g" "$file"
-    fi
-done
-
-echo "[entrypoint] Starting services..."
-exec "$@"
+exec nginx -e /dev/stderr -g 'daemon off;'
 ENTRYPOINT_EOF
 
-RUN chmod +x /entrypoint.sh
+WORKDIR /app/room
 
-ENV EXCALIDRAW_URL=http://localhost
+# The room server passes PORT to server.listen(), which accepts a socket path.
+ENV NODE_ENV=production PORT=/tmp/room.sock
+
+USER 10001:10001
 
 EXPOSE 6001
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD curl -sf http://localhost:6001/health || exit 1
+    CMD wget -q -O /dev/null http://127.0.0.1:6001/health || exit 1
 
 ENTRYPOINT ["/entrypoint.sh"]
-CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/conf.d/supervisord.conf"]
